@@ -10,7 +10,7 @@ using namespace std;
 
 // =========================================================================
 // SELECT MODE TO DEMO:
-// 1 = Violating Mutual Exclusion (no mutex -> torn multi-modal packet)
+// 1 = Violating Mutual Exclusion (no mutex -> torn sensor packet)
 // 2 = Priority Inversion (standard mutex -> background task delays sensor)
 // 3 = QNX Resolution (PTHREAD_PRIO_INHERIT -> deterministic & safe)
 // =========================================================================
@@ -24,8 +24,9 @@ constexpr int8_t PULSE_SENSOR_FAULT = _PULSE_CODE_MINAVAIL + 3;
 struct SensorPacket {
     int   sample_id;
     int   rtc_sec;          // Sensor 1: Real-Time Clock (seconds)
-    float filtered_mic_db;  // Sensor 2: Filtered Microphone level (dB)
-    bool  alarm_due;        // Context-aware trigger (RTC due AND user asleep)
+    bool  peer_recording;   // True while sender peer is recording voice alarm
+    float clean_voice_db;   // Sensor 2: Noise-filtered Microphone voice level (dB)
+    bool  alarm_due;        // True when RTC reaches scheduled peer alarm time
     int   checksum;         // Detects torn/corrupted writes in Mode 1
 };
 
@@ -39,7 +40,8 @@ pthread_mutex_t g_ring_mutex;
 int g_actuator_coid = -1; // Connection ID to Actuator channel
 
 int calcChecksum(const SensorPacket& p) {
-    return p.sample_id + p.rtc_sec + static_cast<int>(p.filtered_mic_db) + (p.alarm_due ? 100 : 0);
+    return p.sample_id + p.rtc_sec + static_cast<int>(p.clean_voice_db)
+           + (p.peer_recording ? 50 : 0) + (p.alarm_due ? 100 : 0);
 }
 
 // -------------------------------------------------------------------------
@@ -63,12 +65,12 @@ void* sensorNodeThread(void* arg) {
 
     int   sample_id           = 0;
     int   rtc_sec             = 0;
-    int   peer_target_sec     = 5;     // Peer #102 scheduled alarm for t = 5s
-    float prev_filtered_db    = 35.0f; // Baseline sleeping room noise (~35 dB)
+    int   peer_target_sec     = 6;     // Peer schedules recorded alarm for t = 6s
+    float prev_voice_db       = 60.0f; // Normal peer speaking level (~60 dB)
     bool  alarm_already_fired = false;
     struct _pulse pulse{};
 
-    cout << "[M1 sensor_node] Multi-modal RTC + Mic Sensor started (Peer alarm at t="
+    cout << "[M1 sensor_node] Started (Peer records voice at t=1..3s, alarm scheduled for t="
          << peer_target_sec << "s)..." << endl;
 
     while (sample_id < 8) {
@@ -78,62 +80,66 @@ void* sensorNodeThread(void* arg) {
             rtc_sec++;
 
             // 2. Multi-Modal Sensor Sampling + Injected Noise & Faults
-            float raw_mic_db = 32.0f + static_cast<float>(rand() % 10); // Quiet room (32-41 dB)
+            // Ticks 1..3: Peer is recording voice message via Microphone
+            bool peer_recording = (rtc_sec >= 1 && rtc_sec <= 3);
+            float raw_mic_db = peer_recording ? (58.0f + static_cast<float>(rand() % 8)) : 0.0f;
 
-            if (sample_id == 3) {
-                raw_mic_db = 68.0f;   // Inject sudden ambient noise spike (e.g., door slam)
+            if (sample_id == 2) {
+                raw_mic_db = 95.0f;   // Inject sudden background noise spike during peer recording
             } else if (sample_id == 7) {
-                raw_mic_db = -999.0f; // Inject Microphone ADC/hardware fault
+                raw_mic_db = -999.0f; // Inject Microphone hardware/driver fault
             }
 
-            // Context-Aware Low-Pass Filter (prevents brief noise spikes from faking "user awake")
-            float filtered_db = (raw_mic_db < 0.0f)
-                                ? raw_mic_db
-                                : (0.6f * raw_mic_db + 0.4f * prev_filtered_db);
-            if (raw_mic_db >= 0.0f) {
-                prev_filtered_db = filtered_db;
+            // Context-Aware Noise Filter (smooths spikes during peer voice recording)
+            float clean_voice_db = 0.0f;
+            if (raw_mic_db < 0.0f) {
+                clean_voice_db = raw_mic_db; // Preserve fault code
+            } else if (peer_recording) {
+                clean_voice_db = 0.6f * raw_mic_db + 0.4f * prev_voice_db;
+                prev_voice_db  = clean_voice_db;
             }
 
-            // Context fusion: Alarm triggers ONLY if RTC reached peer target AND user is still asleep (<55 dB)
-            bool user_asleep = (filtered_db >= 0.0f && filtered_db < 55.0f);
-            bool alarm_due   = (rtc_sec >= peer_target_sec && user_asleep && !alarm_already_fired);
+            // RTC Sensor Check: Trigger alarm when RTC reaches scheduled time (t = 6s)
+            bool alarm_due = (rtc_sec >= peer_target_sec && !alarm_already_fired);
             if (alarm_due) {
                 alarm_already_fired = true;
             }
 
             // 3. Ring Buffer Producer (protected by pthread_mutex_t in Modes 2 & 3)
-        #if RUN_MODE != 1
+#if RUN_MODE != 1
             pthread_mutex_lock(&g_ring_mutex);
-        #endif
+#endif
             if (g_count < RING_SIZE) {
-                g_ring[g_head].sample_id       = sample_id;
-                g_ring[g_head].rtc_sec         = rtc_sec;
+                g_ring[g_head].sample_id      = sample_id;
+                g_ring[g_head].rtc_sec        = rtc_sec;
+                g_ring[g_head].peer_recording = peer_recording;
                 usleep(150000); // Write window to expose torn reads in Mode 1
-                g_ring[g_head].filtered_mic_db = filtered_db;
-                g_ring[g_head].alarm_due       = alarm_due;
-                g_ring[g_head].checksum        = calcChecksum(g_ring[g_head]);
+                g_ring[g_head].clean_voice_db = clean_voice_db;
+                g_ring[g_head].alarm_due      = alarm_due;
+                g_ring[g_head].checksum       = calcChecksum(g_ring[g_head]);
 
                 g_head = (g_head + 1) % RING_SIZE;
                 g_count++;
             }
-        #if RUN_MODE != 1
+#if RUN_MODE != 1
             pthread_mutex_unlock(&g_ring_mutex);
-        #endif
+#endif
 
             cout << "[M1 sensor_node] Tick #" << sample_id
                  << " | RTC=" << rtc_sec << "s"
+                 << " | Rec=" << peer_recording
                  << " | RawMic=" << raw_mic_db << "dB"
-                 << " | FilteredMic=" << filtered_db << "dB"
+                 << " | CleanMic=" << clean_voice_db << "dB"
                  << " | AlarmDue=" << alarm_due << endl;
 
-            // 4. QNX Pulses (MsgSendPulse) for Faults & Wake-Up Anomaly Interrupts
+            // 4. QNX Pulses (MsgSendPulse) for Hardware Faults & Scheduled Alarm Trigger
             if (raw_mic_db < 0.0f) {
                 cout << "   -> [PULSE] Mic hardware fault! MsgSendPulse(PULSE_SENSOR_FAULT)" << endl;
                 if (g_actuator_coid != -1) {
                     MsgSendPulse(g_actuator_coid, -1, PULSE_SENSOR_FAULT, sample_id);
                 }
             } else if (alarm_due) {
-                cout << "   -> [PULSE] Peer alarm due & user asleep! MsgSendPulse(PULSE_WAKE_ANOMALY)" << endl;
+                cout << "   -> [PULSE] RTC reached peer alarm time! MsgSendPulse(PULSE_WAKE_ANOMALY)" << endl;
                 if (g_actuator_coid != -1) {
                     MsgSendPulse(g_actuator_coid, -1, PULSE_WAKE_ANOMALY, rtc_sec);
                 }
@@ -153,9 +159,9 @@ void* ringConsumerThread(void* arg) {
     while (read_count < 8) {
         usleep(1100000); // Reads during sensor_node's write window in Mode 1
 
-    #if RUN_MODE != 1
+#if RUN_MODE != 1
         pthread_mutex_lock(&g_ring_mutex);
-    #endif
+#endif
         if (g_count > 0) {
             SensorPacket pkt = g_ring[g_tail];
             g_tail = (g_tail + 1) % RING_SIZE;
@@ -167,9 +173,9 @@ void* ringConsumerThread(void* arg) {
                      << " (Mutual Exclusion Violated!)" << endl;
             }
         }
-    #if RUN_MODE != 1
+#if RUN_MODE != 1
         pthread_mutex_unlock(&g_ring_mutex);
-    #endif
+#endif
     }
     return nullptr;
 }
@@ -178,9 +184,9 @@ void* ringConsumerThread(void* arg) {
 // BACKGROUND SYNC THREAD (Medium Priority P15): Triggers Priority Inversion
 // -------------------------------------------------------------------------
 void* mediumBackgroundThread(void* arg) {
-    sleep(3);
+    sleep(4);
     time_t end = time(nullptr) + 2;
-    while (time(nullptr) < end) {} // Burns CPU for 2s at Priority 15
+    while (time(nullptr) < end) {} // Burns CPU for 2s at Priority 15 right before t=6s
     return nullptr;
 }
 
