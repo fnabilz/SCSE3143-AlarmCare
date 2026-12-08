@@ -1,0 +1,3 @@
+alarm_scheduler.o: \
+ C:/Users/User/qnxprojects/AlarmCare_cpp/alarm_scheduler.cpp \
+ C:/Users/User/qnxprojects/AlarmCare_cpp/alarmcare_common.h
