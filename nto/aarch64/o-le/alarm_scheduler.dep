@@ -1,3 +1,8 @@
 alarm_scheduler.o: \
+<<<<<<< HEAD
  C:/Users/USERRR/OneDrive/Desktop/SEM5/Ubiquitous_Computing/SCSE3143-AlarmCare/alarm_scheduler.cpp \
  C:/Users/USERRR/OneDrive/Desktop/SEM5/Ubiquitous_Computing/SCSE3143-AlarmCare/alarmcare_common.h
+=======
+ C:/Users/User/qnxprojects/AlarmCare_cpp/alarm_scheduler.cpp \
+ C:/Users/User/qnxprojects/AlarmCare_cpp/alarmcare_common.h
+>>>>>>> 98800df25bbb8160d9d84dbfd65f7e7f1ed14548
