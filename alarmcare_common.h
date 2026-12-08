@@ -10,7 +10,7 @@
 // 2 = Priority Inversion (normal mutex -> peer_sync_service delays alarm)
 // 3 = QNX Fix (PTHREAD_PRIO_INHERIT -> clean audio & on-time alarm)
 // =========================================================================
-#define MODE 1
+#define MODE 2
 
 constexpr const char* SHM_NAME      = "/alarmcare_shm";
 constexpr const char* ACTUATOR_NAME = "alarmcare_actuator";
