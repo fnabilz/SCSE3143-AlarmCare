@@ -1,11 +1,11 @@
 CXX = qcc -Vgcc_ntox86_64
 CXXFLAGS = -Wall -O2 -I.
-TARGETS = alarm_scheduler voice_recorder
+TARGETS = alarm_scheduler voice_recorder wake_actuator
 
 all: $(TARGETS)
 
-# wake_actuator: wake_actuator.cpp alarmcare_common.h
-#	$(CXX) $(CXXFLAGS) wake_actuator.cpp -o wake_actuator
+wake_actuator: wake_actuator.cpp alarmcare_common.h
+	$(CXX) $(CXXFLAGS) wake_actuator.cpp -o wake_actuator
 
 alarm_scheduler: alarm_scheduler.cpp alarmcare_common.h
 	$(CXX) $(CXXFLAGS) alarm_scheduler.cpp -o alarm_scheduler
