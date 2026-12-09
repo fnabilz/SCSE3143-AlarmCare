@@ -1,181 +1,201 @@
-#include <iostream>
-#include <cstring>
-#include <cstdlib>
-#include <unistd.h>
-#include <fcntl.h>
-#include <pthread.h>
-#include <sched.h>
-#include <time.h>
-#include <sys/mman.h>
-#include <sys/dispatch.h>
-#include <sys/neutrino.h>
-
+/*
+ * wake_actuator.cpp  --  MEMBER 4  (tau1: Ti=50 ms, Ci=5 ms, Di=50 ms, P=25)
+ *
+ * Hard real-time audio & haptic actuator.
+ *  - Creates /alarmcare_shm + the process-shared mutex (mode chosen with -m)
+ *  - Registers the named channel and blocks at 0% CPU in MsgReceivePulse()
+ *  - Thread 1 (P25): pulse listener & playback, measures wake latency / WCET
+ *  - Thread 2 (P25): user dismissal & snooze monitor (keys: d=dismiss s=snooze
+ *                    p=stats q=quit; auto-dismisses after 3 s for unattended runs)
+ *
+ * Usage:  ./wake_actuator -m <1|2|3> [-p]
+ *           -m  mode (1 race, 2 plain mutex, 3 priority inheritance). Default 3
+ *           -p  pin all threads to CPU 0 (needed to show priority inversion)
+ * START THIS PROCESS FIRST. Run as root (SCHED_FIFO needs it).
+ */
 #include "alarmcare_common.h"
+#include <signal.h>
+#include <sys/select.h>
 
-// Forward declaration of internal threads
-void* pulse_listener_thread(void* arg);
-void* dismissal_monitor_thread(void* arg);
+#define AUTO_DISMISS_NS  (3LL * 1000000000LL)
+#define SNOOZE_NS        (5LL * 1000000000LL)
 
-// Shared runtime variables
-static SharedAlarmState* g_shm_ptr = nullptr;
-static name_attach_t*    g_attach  = nullptr;
-static bool              g_running = true;
+static volatile sig_atomic_t g_run = 1;
+static AcShared      *g_s         = nullptr;
+static name_attach_t *g_att       = nullptr;
+static int            g_self_coid = -1;
+static bool           g_pin       = false;
 
-// Utility function to get monotonic time in milliseconds
-static uint64_t get_time_ms() {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+/* playback / user state (shared by the two threads) */
+static int      g_playing         = 0;
+static int64_t  g_play_start_ns   = 0;
+static int64_t  g_snooze_until_ns = 0;
+
+/* local WCET bookkeeping (listener thread only) */
+static uint64_t g_activations = 0;
+static uint64_t g_wcet_max_ns = 0;
+
+static void on_signal(int) { g_run = 0; }
+
+static bool has_flag(int argc, char **argv, const char *f)
+{
+    for (int i = 1; i < argc; ++i) if (strcmp(argv[i], f) == 0) return true;
+    return false;
 }
 
-int main() {
-    // 1. Set Process Scheduling Policy & Priority (T1: SCHED_FIFO, Priority 25)
-    struct sched_param thread_sched_param;
-    std::memset(&thread_sched_param, 0, sizeof(thread_sched_param));
-    thread_sched_param.sched_priority = 25;
+/* ---------------- Thread 1: pulse listener & playback ---------------- */
+static void *listener_thread(void *)
+{
+    if (g_pin) ac_pin_to_cpu0();
+    if (ac_set_priority(AC_PRIO_ACTUATOR) != 0)
+        fprintf(stderr, "[actuator] WARNING: cannot set SCHED_FIFO %d (run as root)\n",
+                AC_PRIO_ACTUATOR);
 
-    if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &thread_sched_param) != 0) {
-        std::cerr << "[Member 4: Actuator] Warning: Failed to set SCHED_FIFO Priority 25\n";
-    }
+    struct _pulse pulse;
+    while (g_run) {
+        /* blocks passively: 0% CPU until a pulse arrives */
+        int rcvid = MsgReceivePulse(g_att->chid, &pulse, sizeof(pulse), nullptr);
+        if (rcvid == -1) {
+            if (errno == EINTR) continue;
+            perror("MsgReceivePulse");
+            break;
+        }
+        /* a receiver may adopt the sender's priority: re-assert ours */
+        ac_set_priority(AC_PRIO_ACTUATOR);
 
-    std::cout << "[Member 4: Actuator] Initializing Wake Actuator Subsystem (MODE=" << MODE << ")..." << std::endl;
+        switch (pulse.code) {
+        case AC_PULSE_WAKE_UP: {
+            const int64_t t_start = ac_now_ns();
 
-    // 2. Initialize Shared Memory Region
-    int shm_fd = shm_open(SHM_NAME, O_CREAT | O_RDWR, 0666);
-    if (shm_fd == -1) {
-        perror("[Member 4: Actuator] shm_open failed");
-        return EXIT_FAILURE;
-    }
+            AcAlarmRecord rec;
+            const bool intact = ac_read_alarm(g_s, &rec);    /* may block on lock */
+            const int64_t lat = ac_note_wake_latency(g_s);    /* pulse -> data ready */
 
-    if (ftruncate(shm_fd, sizeof(SharedAlarmState)) == -1) {
-        perror("[Member 4: Actuator] ftruncate failed");
-        close(shm_fd);
-        return EXIT_FAILURE;
-    }
+            ac_spin_ns(2 * 1000000LL);   /* speaker + vibration motor driver work */
 
-    g_shm_ptr = (SharedAlarmState*)mmap(NULL, sizeof(SharedAlarmState),
-                                         PROT_READ | PROT_WRITE,
-                                         MAP_SHARED, shm_fd, 0);
-    close(shm_fd);
+            __atomic_store_n(&g_play_start_ns, ac_now_ns(), __ATOMIC_RELEASE);
+            __atomic_store_n(&g_playing, 1, __ATOMIC_RELEASE);
 
-    if (g_shm_ptr == MAP_FAILED) {
-        perror("[Member 4: Actuator] mmap failed");
-        return EXIT_FAILURE;
-    }
+            const uint64_t exec = (uint64_t)(ac_now_ns() - t_start);
+            ++g_activations;
+            if (exec > g_wcet_max_ns) g_wcet_max_ns = exec;
 
-    // 3. Initialize Process-Shared Mutex according to MODE
-    pthread_mutexattr_t mattr;
-    pthread_mutexattr_init(&mattr);
-    pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
-
-    if (MODE == 3) {
-        // Mode 3: QNX Fix - Enable Priority Inheritance
-        pthread_mutexattr_setprotocol(&mattr, PTHREAD_PRIO_INHERIT);
-        std::cout << "[Member 4: Actuator] Mutex configured with PTHREAD_PRIO_INHERIT (Mode 3).\n";
-    } else if (MODE == 2) {
-        std::cout << "[Member 4: Actuator] Mutex configured standard PTHREAD_PROCESS_SHARED (Mode 2: Priority Inversion).\n";
-    } else {
-        std::cout << "[Member 4: Actuator] Mode 1: Race Condition (Mutex disabled during read operations).\n";
-    }
-
-    pthread_mutex_init(&(g_shm_ptr->mtx), &mattr);
-    pthread_mutexattr_destroy(&mattr);
-
-    // Initialize state default fields
-    g_shm_ptr->target_sec = 0;
-    g_shm_ptr->valid = true;
-    strncpy(g_shm_ptr->voice_text, "Default Wake Up Call!", sizeof(g_shm_ptr->voice_text));
-
-    // 4. Register QNX Named Channel for Pulse Reception
-    g_attach = name_attach(NULL, ACTUATOR_NAME, 0);
-    if (g_attach == NULL) {
-        perror("[Member 4: Actuator] name_attach failed");
-        munmap(g_shm_ptr, sizeof(SharedAlarmState));
-        return EXIT_FAILURE;
-    }
-
-    // 5. Spawn Internal Threads (2 Threads as specified for Member 4)
-    pthread_t thread_listener, thread_dismissal;
-    pthread_create(&thread_listener, NULL, pulse_listener_thread, NULL);
-    pthread_create(&thread_dismissal, NULL, dismissal_monitor_thread, NULL);
-
-    // Wait for internal worker threads
-    pthread_join(thread_listener, NULL);
-    pthread_join(thread_dismissal, NULL);
-
-    // Cleanup Resources
-    name_detach(g_attach, 0);
-    munmap(g_shm_ptr, sizeof(SharedAlarmState));
-    std::cout << "[Member 4: Actuator] Process Terminated Cleanly.\n";
-    return EXIT_SUCCESS;
-}
-
-// -------------------------------------------------------------------------
-// Thread 1: High-Priority Pulse Listener & Audio Playback Thread (T1)
-// -------------------------------------------------------------------------
-void* pulse_listener_thread(void* arg) {
-    struct _pulse pulse_msg;
-
-    std::cout << "[Thread 1: Actuator] Pulse listener thread running. Waiting on MsgReceivePulse()...\n";
-
-    while (g_running) {
-        // Passively block waiting for pulses from alarm_scheduler (0% CPU)
-        int rcvid = MsgReceivePulse(g_attach->chid, &pulse_msg, sizeof(pulse_msg), NULL);
-        if (rcvid == 0) {
-            if (pulse_msg.code == PULSE_WAKE_UP) {
-                uint64_t start_time = get_time_ms();
-                std::cout << "\n[ALARM TRIGGERED] Actuator received wake pulse at T=" 
-                          << start_time << " ms" << std::endl;
-
-                char audio_buffer[64];
-                bool is_valid = true;
-
-                // Execute data retrieval protocol based on system MODE
-                if (MODE == 1) {
-                    // Mode 1: Race Condition (No mutex protection on read)
-                    // Reads direct memory regardless of whether voice_recorder is mid-write
-                    strncpy(audio_buffer, g_shm_ptr->voice_text, sizeof(audio_buffer));
-                    is_valid = g_shm_ptr->valid;
-                } else {
-                    // Mode 2 & 3: Mutex protected read
-                    pthread_mutex_lock(&(g_shm_ptr->mtx));
-                    strncpy(audio_buffer, g_shm_ptr->voice_text, sizeof(audio_buffer));
-                    is_valid = g_shm_ptr->valid;
-                    pthread_mutex_unlock(&(g_shm_ptr->mtx));
-                }
-
-                // Play back audio & drive hardware output simulation
-                std::cout << " -> Driving Haptic Vibration Motor..." << std::endl;
-                if (!is_valid && MODE == 1) {
-                    std::cout << " -> [AUDIO PLAYBACK CORRUPTED]: \"" << audio_buffer 
-                              << "\" (Torn State Detected!)" << std::endl;
-                } else {
-                    std::cout << " -> [AUDIO PLAYBACK SUCCESS]: \"" << audio_buffer 
-                              << "\"" << std::endl;
-                }
-
-                // WCET Latency Metric Logging (Target Ci: 5 ms)
-                usleep(5000); // Simulate speaker playback hardware execution (5 ms)
-                uint64_t end_time = get_time_ms();
-                std::cout << "[LATENCY LOG] WCET Actuation Latency: " 
-                          << (end_time - start_time) << " ms (Deadline: 50 ms)\n" << std::endl;
-            }
-        } else if (rcvid == -1) {
-            std::cerr << "[Thread 1: Actuator] Error in MsgReceivePulse\n";
+            printf("[actuator] WAKE seq=%u fill=0x%02X %s  latency=%.3f ms  exec=%.3f ms%s\n",
+                   rec.seq, rec.payload[0], intact ? "intact" : "**TORN**",
+                   lat / 1e6, exec / 1e6,
+                   lat > (int64_t)AC_PERIOD_ACTUATOR_MS * 1000000LL ? "  ** DEADLINE MISS **" : "");
+            fflush(stdout);
+            break;
+        }
+        case AC_PULSE_SHUTDOWN:
+            g_run = 0;
+            break;
+        case _PULSE_CODE_DISCONNECT:
+            ConnectDetach(pulse.scoid);
+            break;
+        default:
             break;
         }
     }
-    return NULL;
+    return nullptr;
 }
 
-// -------------------------------------------------------------------------
-// Thread 2: User Dismissal & Snooze Monitor Thread
-// -------------------------------------------------------------------------
-void* dismissal_monitor_thread(void* arg) {
-    std::cout << "[Thread 2: Actuator] Dismissal & Snooze monitor thread active.\n";
-    while (g_running) {
-        // Polls for user dismissal/snooze hardware inputs or signals periodically
-        sleep(5);
+/* ---------------- Thread 2: dismissal & snooze monitor ---------------- */
+static void *user_thread(void *)
+{
+    if (g_pin) ac_pin_to_cpu0();
+    ac_set_priority(AC_PRIO_ACTUATOR);
+
+    bool stdin_ok = true;
+    while (g_run) {
+        if (stdin_ok) {
+            fd_set rf; FD_ZERO(&rf); FD_SET(0, &rf);
+            struct timeval tv = { 0, 100 * 1000 };
+            if (select(1, &rf, nullptr, nullptr, &tv) > 0 && FD_ISSET(0, &rf)) {
+                char c;
+                ssize_t n = read(0, &c, 1);
+                if (n == 0) {
+                    stdin_ok = false;                 /* EOF (background run) */
+                } else if (n == 1) {
+                    if (c == 'd') {
+                        __atomic_store_n(&g_playing, 0, __ATOMIC_RELEASE);
+                        puts("[actuator] user DISMISSED"); fflush(stdout);
+                    } else if (c == 's') {
+                        __atomic_store_n(&g_playing, 0, __ATOMIC_RELEASE);
+                        g_snooze_until_ns = ac_now_ns() + SNOOZE_NS;
+                        puts("[actuator] user SNOOZED (5 s)"); fflush(stdout);
+                    } else if (c == 'p') {
+                        ac_print_stats(g_s);
+                    } else if (c == 'q') {
+                        g_run = 0;
+                    }
+                }
+            }
+        } else {
+            ac_sleep_ns(100 * 1000000LL);
+        }
+
+        const int64_t now = ac_now_ns();
+
+        /* unattended runs: auto-dismiss after 3 s of playback */
+        if (__atomic_load_n(&g_playing, __ATOMIC_ACQUIRE) &&
+            now - __atomic_load_n(&g_play_start_ns, __ATOMIC_ACQUIRE) > AUTO_DISMISS_NS) {
+            __atomic_store_n(&g_playing, 0, __ATOMIC_RELEASE);
+            puts("[actuator] auto-dismissed"); fflush(stdout);
+        }
+
+        /* snooze expiry: re-trigger ourselves with a wake-up pulse */
+        if (g_snooze_until_ns != 0 && now >= g_snooze_until_ns) {
+            g_snooze_until_ns = 0;
+            __atomic_store_n(&g_s->last_trigger_ns, now, __ATOMIC_RELEASE);
+            MsgSendPulse(g_self_coid, SIGEV_PULSE_PRIO_INHERIT, AC_PULSE_WAKE_UP, 0);
+        }
     }
-    return NULL;
+    return nullptr;
+}
+
+int main(int argc, char **argv)
+{
+    const uint32_t mode = ac_parse_mode(argc, argv, AC_MODE_PRIO_INHERIT);
+    g_pin = has_flag(argc, argv, "-p");
+
+    signal(SIGINT,  on_signal);
+    signal(SIGTERM, on_signal);
+
+    g_s = ac_shm_create(mode);
+    if (!g_s) return 1;
+
+    g_att = name_attach(nullptr, AC_CHANNEL_NAME, 0);
+    if (!g_att) { perror("name_attach"); return 1; }
+
+    g_self_coid = ConnectAttach(ND_LOCAL_NODE, 0, g_att->chid, _NTO_SIDE_CHANNEL, 0);
+    if (g_self_coid == -1) { perror("ConnectAttach(self)"); return 1; }
+
+    printf("[actuator] %s | pinned=%d | channel '%s' ready\n",
+           ac_mode_name(mode), (int)g_pin, AC_CHANNEL_NAME);
+    fflush(stdout);
+
+    pthread_t t1, t2;
+    pthread_create(&t1, nullptr, listener_thread, nullptr);
+    pthread_create(&t2, nullptr, user_thread, nullptr);
+
+    for (int i = 0; g_run; ++i) {
+        sleep(1);
+        if (i % 5 == 4) ac_print_stats(g_s);
+    }
+
+    /* wake the listener out of MsgReceivePulse */
+    MsgSendPulse(g_self_coid, SIGEV_PULSE_PRIO_INHERIT, AC_PULSE_SHUTDOWN, 0);
+    pthread_join(t1, nullptr);
+    pthread_join(t2, nullptr);
+
+    printf("[actuator] activations=%llu  observed WCET=%.3f ms (budget %d ms)\n",
+           (unsigned long long)g_activations, g_wcet_max_ns / 1e6, AC_WCET_ACTUATOR_MS);
+    ac_print_stats(g_s);
+
+    ConnectDetach(g_self_coid);
+    name_detach(g_att, 0);
+    munmap(g_s, sizeof(AcShared));
+    shm_unlink(AC_SHM_NAME);
+    return 0;
 }
